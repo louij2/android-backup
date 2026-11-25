@@ -55,6 +55,19 @@ class Limit(unittest.TestCase):
         self.assertEqual(deferred, 300_000_000)
 
 
+class CopiedBytes(unittest.TestCase):
+    def test_unreadable_files_are_not_counted_as_copied(self):
+        files = [(4_000_000_000, 1, "Android/data/x/big.bin"), (1_000, 1, "Documents/b.txt")]
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(ab, "storage_roots", return_value=[("/sdcard/", "files")]), \
+                mock.patch.object(ab, "list_files", return_value=files), \
+                mock.patch.object(ab, "pull", side_effect=lambda a, r, dest, size=0: "Permission denied" if "big" in r else None), \
+                mock.patch.object(ab, "online", return_value=True), \
+                mock.patch.object(ab, "update_state"):
+            n, copied, failed, copied_bytes, deferred = ab.sync_files("R5CT1234ABC", "S", Path(d), open("/dev/null", "wb"))
+        self.assertEqual((copied, failed, copied_bytes), (1, 1, 1_000))
+
+
 class Due(unittest.TestCase):
     def state(self, **s):
         return mock.patch.object(ab, "load_state", return_value={"S": s})

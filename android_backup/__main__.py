@@ -267,7 +267,7 @@ def sync_files(a, serial, top, lf, limit=None):
                 deferred += t[0]
         todo = kept
     total = sum(t[0] for t in todo) or 1
-    done = copied = failed = 0
+    done = copied = failed = copied_bytes = 0
     log(f"{serial}: {n_files} files on the device, {len(todo)} to copy ({total / 1e9:.2f} GB)"
         + (f", {deferred / 1e9:.2f} GB waiting for Wi-Fi" if deferred else ""))
     last_pct = -1
@@ -280,12 +280,13 @@ def sync_files(a, serial, top, lf, limit=None):
             lf.write(f"FAILED {root}{rel}: {err}\n".encode(errors="surrogateescape"))
         else:
             copied += 1
-        done += size
+            copied_bytes += size
+        done += size  # progress counts failures too, or the bar never reaches 100%
         pct = int(done * 100 / total)
         if pct != last_pct:
             last_pct = pct
             update_state(serial, progress=pct)
-    return n_files, copied, failed, done, deferred
+    return n_files, copied, failed, copied_bytes, deferred
 
 
 PKG_RE = re.compile(r"^package:(\S+) versionCode:(\d+)")
