@@ -33,8 +33,36 @@ every app from it. After a restore, apps come back but start logged out. Apps th
 own exports in shared storage are covered by `files/`. This can be most of a device: a tablet
 with 209 GB used had 178 GB of private app data, whatever the apps keep privately.
 
-MMS messages and contact photos aren't included. The backups aren't encrypted, so keep them on
-a private share. `snapshots/` holds your messages and contacts in plain text.
+MMS messages and contact photos aren't included. The backup folders aren't encrypted, so keep
+them on a private share: `snapshots/` holds your messages and contacts in plain text. To send a
+copy off-site, turn on the encrypted copy below and send only that.
+
+## Encrypted copy (restic)
+
+Set `RESTIC_REPOSITORY` and `RESTIC_PASSWORD`, and after every good backup the device's folder
+is added to a [restic](https://restic.net) repository: encrypted (file names too), deduplicated
+and compressed. Copy that repository off-site (rsync, rclone, a cloud bucket) and leave the
+plain folders out. The first run copies everything; after that only changes are added.
+
+```sh
+  -v /srv/android-backup-encrypted:/encrypted \
+  -e RESTIC_REPOSITORY=/encrypted \
+  --env-file /srv/android-backup/restic.env   # RESTIC_PASSWORD=..., chmod 600
+```
+
+The repository is created on the first run. Keep the password somewhere other than the server:
+without it the copy can't be read. `RESTIC_KEEP` (default `--keep-daily 7 --keep-weekly 5
+--keep-monthly 12`) is applied per device, and unused data is pruned every `RESTIC_PRUNE_DAYS`
+(default 7). Any restic repository URL works too, for example `sftp:user@host:/path`.
+
+Restore:
+
+```sh
+docker exec android-backup restic snapshots
+docker exec android-backup restic restore latest --tag <model>-<serial> --target /backups/restore
+```
+
+`android-backup encrypt [serial...]` adds the device folders now, without a new backup.
 
 ## Run
 
@@ -97,12 +125,17 @@ while its changed files came to 30-50 MB.
 | `DISCORD_WEBHOOK_URL` | | Alert on failed backups |
 | `NOTIFY_SUCCESS` | `false` | Also post successful backups |
 | `PUID` / `PGID` | `99` / `100` | Owner of the finished backup |
+| `RESTIC_REPOSITORY` | | Turns on the encrypted copy; a path or any restic repository URL |
+| `RESTIC_PASSWORD` | | Repository password; pass it with `--env-file` |
+| `RESTIC_KEEP` | `--keep-daily 7 --keep-weekly 5 --keep-monthly 12` | restic `forget` policy, per device |
+| `RESTIC_PRUNE_DAYS` | `7` | Most days between prunes |
 
 ## Status and metrics
 
 - `http://server:9872/`: status page with a "Back up now" button per device
 - `/metrics`: Prometheus, including `android_backup_last_success_timestamp_seconds`,
-  `android_backup_last_ok`, `android_backup_files_failed` and `android_backup_safe_to_unplug`
+  `android_backup_last_ok`, `android_backup_files_failed`, `android_backup_safe_to_unplug`,
+  `android_backup_encrypted_last_ok` and `android_backup_encrypted_last_success_timestamp_seconds`
 - `POST /api/backup?serial=<serial>`: start a backup; leave out `serial` for every connected device
 
 ## Command line
@@ -110,6 +143,7 @@ while its changed files came to 30-50 MB.
 ```sh
 docker exec android-backup android-backup backup [serial...]
 docker exec android-backup android-backup status
+docker exec android-backup android-backup encrypt [serial...]
 docker exec android-backup android-backup adb devices -l
 ```
 
