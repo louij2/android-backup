@@ -10,10 +10,14 @@ once every BACKUP_INTERVAL_HOURS. Each device gets <backup dir>/<model>-<serial>
 
 Private app data (/data/data) can't be reached without root.
 
+With RESTIC_REPOSITORY set, each device folder is also added to an encrypted restic repository
+after every good backup, so that copy, not the plain folder, can go off-site.
+
 Commands:
   serve                 device watcher + status page (default)
   backup [SERIAL...]    back up connected devices now, in the foreground
   status                print the last result for each device
+  encrypt [SERIAL...]   add device folders to the restic repository now
   adb ARGS...           run adb with this container's key (e.g. `adb devices -l`)
 """
 import argparse
@@ -51,6 +55,9 @@ WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 NOTIFY_SUCCESS = os.environ.get("NOTIFY_SUCCESS", "false").lower() in ("1", "true", "yes")
 PUID = int(os.environ.get("PUID", "99"))  # Unraid's nobody:users, so the backups are usable over SMB
 PGID = int(os.environ.get("PGID", "100"))
+RESTIC_REPO = os.environ.get("RESTIC_REPOSITORY", "").strip()
+RESTIC_KEEP = os.environ.get("RESTIC_KEEP", "--keep-daily 7 --keep-weekly 5 --keep-monthly 12").split()
+RESTIC_PRUNE_DAYS = float(os.environ.get("RESTIC_PRUNE_DAYS", "7"))
 POLL_SECONDS = 30
 CONNECT_EVERY = 300
 
@@ -535,7 +542,50 @@ def backup_one(serial, a):
         notify(f"✅ Android backup OK: **{label}**: {message}")
     elif not ok and not gone:  # unplugging mid-run isn't a failure; it resumes next time
         notify(f"⚠️ Android backup FAILED: **{label}**: {message}")
+    if ok:
+        encrypt(serial, label)  # the device isn't needed for this, so it's already safe to unplug
     return ok
+
+
+# --- encryption -----------------------------------------------------------------------
+
+def restic(*args, timeout=6 * 3600):
+    return subprocess.run(["restic", *args], capture_output=True, text=True, errors="replace", timeout=timeout)
+
+
+def encrypt(serial, label):
+    """Add one device folder to the restic repository (encrypted with RESTIC_PASSWORD), then
+    apply RESTIC_KEEP. Prunes at most every RESTIC_PRUNE_DAYS. Returns True on success."""
+    if not RESTIC_REPO:
+        return True
+    started = time.time()
+    try:
+        if restic("cat", "config", timeout=120).returncode != 0:
+            r = restic("init", timeout=300)
+            if r.returncode != 0:
+                raise RuntimeError(f"restic init: {r.stderr.strip()[-300:]}")
+            log(f"restic: created repository {RESTIC_REPO}")
+        r = restic("backup", "--host", "android-backup", "--tag", label, "--json", "-q", str(BACKUPS / label))
+        if r.returncode not in (0, 3):  # 3 = some files could not be read; the snapshot still exists
+            raise RuntimeError(f"restic backup: {r.stderr.strip()[-300:]}")
+        summary = next((json.loads(l) for l in r.stdout.splitlines() if '"summary"' in l), {})
+        stamp = CONFIG / "restic-last-prune"
+        prune = not stamp.exists() or time.time() - stamp.stat().st_mtime >= RESTIC_PRUNE_DAYS * 86400
+        r = restic("forget", "--host", "android-backup", "--tag", label, *RESTIC_KEEP, *(["--prune"] if prune else []))
+        if r.returncode != 0:
+            raise RuntimeError(f"restic forget: {r.stderr.strip()[-300:]}")
+        if prune:
+            stamp.touch()
+    except (RuntimeError, subprocess.SubprocessError, OSError, ValueError) as e:
+        update_state(serial, encrypt_rc=1, encrypt_message=str(e)[-300:])
+        log(f"{label}: encryption FAILED: {e}")
+        notify(f"⚠️ Android backup encryption FAILED: **{label}**: {str(e)[-300:]}")
+        return False
+    added = summary.get("data_added", 0)
+    update_state(serial, encrypt_rc=0, encrypt_last_success=time.time(), encrypt_duration=round(time.time() - started),
+                 encrypt_message=f"snapshot {summary.get('snapshot_id', '?')[:8]}, {added / 1e9:.2f} GB added")
+    log(f"{label}: encrypted copy updated in {time.time() - started:.0f}s ({added / 1e9:.2f} GB added)")
+    return True
 
 
 def due(serial, a):
@@ -616,19 +666,23 @@ def metrics():
         "files_failed": "files_failed",
         "apks_failed": "apks_failed",
         "snapshot_problems": "snapshot_problems",
+        "encrypted_last_success_timestamp_seconds": "encrypt_last_success",
+        "encrypted_last_duration_seconds": "encrypt_duration",
     }
     for metric, key in series.items():
         lines.append(f"# TYPE android_backup_{metric} gauge")
         for serial, s in st.items():
             if key in s:
                 lines.append(f'android_backup_{metric}{{serial="{label_escape(serial)}",name="{label_escape(s.get("name", serial))}"}} {s[key]}')
-    for name in ("last_ok", "running", "progress_percent", "connected", "safe_to_unplug", "light_mode", "deferred_bytes"):
+    for name in ("last_ok", "encrypted_last_ok", "running", "progress_percent", "connected", "safe_to_unplug", "light_mode", "deferred_bytes"):
         lines.append(f"# TYPE android_backup_{name} gauge")
     for serial, s in st.items():
         lab = f'serial="{label_escape(serial)}",name="{label_escape(s.get("name", serial))}"'
         running = bool(s.get("running"))
         if "last_rc" in s:
             lines.append(f"android_backup_last_ok{{{lab}}} {1 if s['last_rc'] == 0 else 0}")
+        if "encrypt_rc" in s:
+            lines.append(f"android_backup_encrypted_last_ok{{{lab}}} {1 if s['encrypt_rc'] == 0 else 0}")
         lines.append(f"android_backup_running{{{lab}}} {1 if running else 0}")
         lines.append(f"android_backup_progress_percent{{{lab}}} {s.get('progress', 0) if running else 0}")
         lines.append(f"android_backup_connected{{{lab}}} {1 if serial in _seen['connected'] else 0}")
@@ -655,7 +709,9 @@ def status_page():
             f"<tr><td>{html.escape(s.get('name', serial))}<br><small>{html.escape(serial)}</small></td>"
             f"<td class={badge.split()[0]}>{badge}</td><td>{link or 'away'}</td><td>{fmt_ts(s.get('last_success'))}</td>"
             f"<td>{s.get('size_bytes', 0) / 1e9:.1f} GB</td>"
-            f"<td><small>{html.escape(s.get('last_message', ''))}</small></td>"
+            f"<td><small>{html.escape(s.get('last_message', ''))}"
+            + (f"<br>encrypted: {html.escape(s.get('encrypt_message', ''))}" if "encrypt_rc" in s else "")
+            + "</small></td>"
             f"<td><form method=post action='/api/backup?serial={q}'><button>Back up now</button></form></td></tr>")
     waiting = "".join(f"<p class=failed>⚠ <b>{html.escape(a)}</b>: tap <b>Allow</b> on the device (tick “Always allow”).</p>"
                       for a in _seen["unauthorized"])
@@ -730,6 +786,17 @@ def cmd_backup(args):
     return 0 if results and all(results.values()) else 1
 
 
+def cmd_encrypt(args):
+    if not RESTIC_REPO:
+        print("RESTIC_REPOSITORY is not set")
+        return 1
+    results = [encrypt(serial, s.get("name", serial)) for serial, s in sorted(load_state().items())
+               if (not args.serial or serial in args.serial) and (BACKUPS / s.get("name", serial)).is_dir()]
+    if not results:
+        print("no device folders to encrypt")
+    return 0 if results and all(results) else 1
+
+
 def cmd_status(_args):
     for serial, s in sorted(load_state().items()):
         print(f"{s.get('name', serial)}: rc={s.get('last_rc')} last_success={fmt_ts(s.get('last_success'))} "
@@ -747,8 +814,10 @@ def main():
     b = sub.add_parser("backup")
     b.add_argument("serial", nargs="*")
     sub.add_parser("status")
+    e = sub.add_parser("encrypt")
+    e.add_argument("serial", nargs="*")
     args = p.parse_args()
-    return {"serve": cmd_serve, "backup": cmd_backup, "status": cmd_status, None: cmd_serve}[args.cmd](args) or 0
+    return {"serve": cmd_serve, "backup": cmd_backup, "status": cmd_status, "encrypt": cmd_encrypt, None: cmd_serve}[args.cmd](args) or 0
 
 
 if __name__ == "__main__":

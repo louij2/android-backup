@@ -1,7 +1,7 @@
 FROM python:3.13-slim
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends tini \
+ && apt-get install -y --no-install-recommends tini restic ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
 # Google's adb: Debian's is too old for Android 11+ wireless debugging. Only the adb binary is kept.
